@@ -5,11 +5,14 @@ import copy
 import datetime
 import enum
 import importlib.util
+import inspect
 import json
+import os
 import sys
 import time
 import types
 import unittest
+import warnings
 import weakref
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -73,11 +76,9 @@ def load_plugin():
         for name in (
             "astrbot",
             "astrbot.api",
-            "astrbot.api.all",
             "astrbot.api.event",
+            "astrbot.api.star",
             "astrbot.core",
-            "astrbot.core.message",
-            "astrbot.core.message.message_event_result",
             "astrbot.core.platform",
             "astrbot.core.platform.message_session",
             "astrbot.core.platform.message_type",
@@ -86,17 +87,16 @@ def load_plugin():
         )
     }
     modules["astrbot.api"].logger = Mock()
-    modules["astrbot.api.all"].Context = object
-    modules["astrbot.api.all"].Star = Star
-    modules["astrbot.api.all"].register = decorator
+    modules["astrbot.api.star"].Context = object
+    modules["astrbot.api.star"].Star = Star
     modules["astrbot.api.event"].AstrMessageEvent = object
+    modules["astrbot.api.event"].MessageChain = MessageChain
     modules["astrbot.api.event"].filter = types.SimpleNamespace(
         command=decorator,
         event_message_type=decorator,
         after_message_sent=decorator,
         EventMessageType=types.SimpleNamespace(ALL="ALL"),
     )
-    modules["astrbot.core.message.message_event_result"].MessageChain = MessageChain
     modules["astrbot.core.platform.message_session"].MessageSession = MessageSession
     modules["astrbot.core.platform.message_type"].MessageType = MessageType
     modules["astrbot.core.utils.session_lock"].session_lock_manager = LockManager()
@@ -107,6 +107,25 @@ def load_plugin():
     with patch.dict(sys.modules, {**modules, spec.name: module}):
         spec.loader.exec_module(module)
     return module
+
+
+def _ensure_win32_paths() -> None:
+    if sys.platform != "win32":
+        return
+    site = Path(sys.prefix) / "Lib" / "site-packages"
+    for rel in ("win32", "win32/lib", "Pythonwin"):
+        candidate = site / rel
+        if candidate.is_dir() and str(candidate) not in sys.path:
+            sys.path.append(str(candidate))
+    if hasattr(os, "add_dll_directory"):
+        for rel in ("pywin32_system32", "win32"):
+            candidate = site / rel
+            if candidate.is_dir():
+                os.add_dll_directory(str(candidate))
+
+
+_ensure_win32_paths()
+HAS_ASTRBOT = importlib.util.find_spec("astrbot") is not None
 
 
 plugin = load_plugin()
@@ -209,9 +228,6 @@ class Context:
         self.request_context_ref = None
         self.response_ref = None
 
-    def get_config(self, umo=None):
-        return {"agent_runner": {"runner_type": "local"}}
-
     def get_platform_inst(self, platform_id):
         if not self.platform_available:
             return None
@@ -219,11 +235,9 @@ class Context:
             meta=lambda: types.SimpleNamespace(name="aiocqhttp")
         )
 
-    async def resolve_persona(
-        self, *, umo, conversation_persona_id, platform_name, provider_settings=None
-    ):
-        self.persona_calls.append((umo, conversation_persona_id, platform_name))
-        return "selected-persona", self.persona, None, False
+    async def resolve_persona(self, *, umo, platform_name):
+        self.persona_calls.append((umo, platform_name))
+        return "selected-persona", self.persona, False
 
     async def get_current_chat_provider_id(self, umo):
         self.selected_umo = umo
@@ -427,9 +441,7 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request["contexts"][1:], history)
         self.assertIsNone(request["tools"])
         self.assertFalse(request["kwargs"])
-        self.assertEqual(
-            self.context.persona_calls, [(UMO, "selected-persona", "aiocqhttp")]
-        )
+        self.assertEqual(self.context.persona_calls, [(UMO, "aiocqhttp")])
         self.assertEqual(self.context.request_context_ref, [])
         self.assertIsNone(self.context.response_ref())
         self.assertEqual(self.context.kv, {})
@@ -682,14 +694,17 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
             "persona_id": "new-persona",
         }
         manager.current_id = "conversation-2"
+        self.context.persona = {
+            "prompt": "SWITCHED_PERSONA_PROMPT",
+            "_begin_dialogs_processed": [],
+        }
         binding = self.bot._binding
         result = await self.bot._tick(bypass_rules=True)
         self.assertEqual(result.status, "SENT")
         self.assertIs(self.bot._binding, binding)
-        self.assertEqual(self.context.calls[0]["contexts"][1:], new_history)
-        self.assertEqual(
-            self.context.persona_calls[0], (UMO, "new-persona", "aiocqhttp")
-        )
+        self.assertEqual(self.context.calls[0]["contexts"], new_history)
+        self.assertIn("SWITCHED_PERSONA_PROMPT", self.context.calls[0]["system_prompt"])
+        self.assertEqual(self.context.persona_calls[0], (UMO, "aiocqhttp"))
         self.assertEqual(manager.updated[0][1], "conversation-2")
         self.assertEqual(
             manager.conversations["conversation-1"]["history"], old_history
@@ -1088,6 +1103,186 @@ class FlowTests(unittest.IsolatedAsyncioTestCase):
         before = self.bot._activity_revision
         await self.bot.on_user_message(Event("hi", umo="other:FriendMessage:101"))
         self.assertEqual(self.bot._activity_revision, before)
+
+    async def test_none_persona_from_resolve_selected_persona_is_handled(self):
+        self.context.persona = None
+        result = await self.bot._tick(bypass_rules=True, deliver=False)
+        self.assertEqual(result.status, "APPROVED")
+        self.assertEqual(self.context.persona_calls, [(UMO, "aiocqhttp")])
+
+
+@unittest.skipUnless(HAS_ASTRBOT, "requires AstrBot 4.30 on PYTHONPATH")
+class AstrBot430ContractTests(unittest.IsolatedAsyncioTestCase):
+    @staticmethod
+    def _load_real_plugin():
+        repo_root = Path(__file__).resolve().parents[1]
+        module_name = "subconscious_real_430_under_test"
+        sys.modules.pop(module_name, None)
+        spec = importlib.util.spec_from_file_location(module_name, repo_root / "main.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[module_name] = module
+        spec.loader.exec_module(module)
+        return module
+
+    def test_real_astrbot_430_import_without_register_or_deprecation_warnings(self):
+        from astrbot.api.star import Star as RealStar
+
+        repo_root = Path(__file__).resolve().parents[1]
+        source = (repo_root / "main.py").read_text(encoding="utf-8")
+        self.assertNotIn("@register", source)
+        self.assertNotIn("register_star", source)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", DeprecationWarning)
+            real_plugin = self._load_real_plugin()
+
+        plugin_deprecations = [
+            w
+            for w in caught
+            if issubclass(w.category, DeprecationWarning)
+            and (
+                "main.py" in str(w.filename)
+                or "register_star" in str(w.message)
+                or "astrbot\\core\\star" in str(w.filename)
+                or "astrbot/core/star" in str(w.filename)
+            )
+        ]
+        self.assertEqual(plugin_deprecations, [])
+        self.assertTrue(issubclass(real_plugin.SubconsciousPlugin, RealStar))
+
+    def test_real_430_api_signatures_bind_plugin_call_args(self):
+        from astrbot.core.conversation_mgr import ConversationManager
+        from astrbot.core.persona_mgr import PersonaManager
+        from astrbot.core.platform.message_session import (
+            MessageSession as RealMessageSession,
+        )
+        from astrbot.core.star.context import Context as RealContext
+        from astrbot.core.utils.session_lock import SessionLockManager
+
+        persona_sig = inspect.signature(PersonaManager.resolve_selected_persona)
+        self.assertEqual(
+            list(persona_sig.parameters.keys()), ["self", "umo", "platform_name"]
+        )
+        self.assertEqual(
+            persona_sig.parameters["umo"].kind, inspect.Parameter.KEYWORD_ONLY
+        )
+        self.assertEqual(
+            persona_sig.parameters["platform_name"].kind, inspect.Parameter.KEYWORD_ONLY
+        )
+        self.assertNotIn("conversation_persona_id", persona_sig.parameters)
+        self.assertNotIn("provider_settings", persona_sig.parameters)
+        persona_sig.bind(object(), umo=UMO, platform_name="aiocqhttp")
+
+        # Verify all other AstrBot 4.30 APIs invoked by main.py bind cleanly.
+        inspect.signature(RealContext.get_platform_inst).bind(object(), "custom-instance")
+        inspect.signature(RealContext.get_current_chat_provider_id).bind(object(), UMO)
+        inspect.signature(RealContext.llm_generate).bind(
+            object(),
+            chat_provider_id="provider-id",
+            prompt="prompt",
+            contexts=[],
+            system_prompt="sys",
+        )
+        inspect.signature(RealContext.send_message).bind(object(), UMO, object())
+        inspect.signature(ConversationManager.get_curr_conversation_id).bind(
+            object(), UMO
+        )
+        inspect.signature(ConversationManager.get_conversation).bind(
+            object(), UMO, "cid-1"
+        )
+        inspect.signature(ConversationManager.update_conversation).bind(
+            object(),
+            unified_msg_origin=UMO,
+            conversation_id="cid-1",
+            history=[],
+        )
+        inspect.signature(SessionLockManager.acquire_lock).bind(object(), UMO)
+        session = RealMessageSession.from_str(UMO)
+        self.assertEqual(session.platform_name, "custom-instance")
+        self.assertEqual(session.session_id, "101")
+
+    async def test_tick_against_real_430_persona_manager(self):
+        from astrbot.core import persona_mgr
+        from astrbot.core.db.po import Personality
+        from astrbot.core.persona_mgr import PersonaManager
+
+        real_plugin = self._load_real_plugin()
+
+        class FakeACM:
+            def __init__(self, persona_id: str):
+                self.persona_id = persona_id
+                self.default_conf = {
+                    "agent": {
+                        "runtime": "astrbot",
+                        "config": {"persona": {"persona_id": persona_id}},
+                    }
+                }
+
+            def get_conf(self, umo=None):
+                return {
+                    "agent": {
+                        "runtime": "astrbot",
+                        "config": {"persona": {"persona_id": self.persona_id}},
+                    }
+                }
+
+        fake_acm = FakeACM("subconscious-v430")
+        real_pm = PersonaManager(db_helper=Mock(), acm=fake_acm)
+        real_pm.personas_v3 = [
+            Personality(
+                prompt="REAL_430_PERSONA_PROMPT",
+                name="subconscious-v430",
+                begin_dialogs=[],
+                mood_imitation_dialogs=[],
+                tools=None,
+                skills=None,
+                custom_error_message=None,
+                _begin_dialogs_processed=[
+                    {"role": "assistant", "content": "REAL_430_EXAMPLE"}
+                ],
+                _mood_imitation_dialogs_processed="",
+            )
+        ]
+
+        ctx = Context()
+        ctx.persona_manager = real_pm
+        bot = real_plugin.SubconsciousPlugin(ctx, {"target_user_id": "101"})
+        bot._binding = real_plugin.Binding(UMO, "101")
+        bot._last_activity_time = time.time() - 10800
+
+        with (
+            patch.object(real_plugin, "_get_cst_now", return_value=DAY),
+            patch.object(
+                persona_mgr, "get_overrides", new=AsyncMock(return_value=set())
+            ),
+        ):
+            result = await bot._tick(bypass_rules=True, deliver=False)
+            self.assertEqual(result.status, "APPROVED")
+            self.assertIn("REAL_430_PERSONA_PROMPT", ctx.calls[0]["system_prompt"])
+            self.assertEqual(
+                ctx.calls[0]["contexts"][0],
+                {"role": "assistant", "content": "REAL_430_EXAMPLE"},
+            )
+
+            # Also verify real PersonaManager returning (persona_id, None, False).
+            fake_acm.persona_id = "[%None]"
+            result_none = await bot._tick(bypass_rules=True, deliver=False)
+            self.assertEqual(result_none.status, "APPROVED")
+            self.assertNotIn("REAL_430_PERSONA_PROMPT", ctx.calls[1]["system_prompt"])
+
+    def test_metadata_yaml_valid_for_astrbot_430(self):
+        from astrbot.core.star.star_manager import PluginManager
+
+        repo_root = Path(__file__).resolve().parents[1]
+        meta = PluginManager._load_plugin_metadata(str(repo_root))
+        self.assertIsNotNone(meta)
+        self.assertEqual(meta.name, "astrbot_plugin_subconscious")
+        self.assertEqual(meta.version, "v0.3.0")
+        self.assertEqual(meta.astrbot_version, ">=4.30.0,<5")
+        is_valid, err = PluginManager._validate_astrbot_version_specifier(
+            meta.astrbot_version
+        )
+        self.assertTrue(is_valid, err)
 
 
 if __name__ == "__main__":

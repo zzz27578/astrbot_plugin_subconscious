@@ -9,9 +9,8 @@ import time
 from dataclasses import asdict, dataclass
 
 from astrbot.api import logger
-from astrbot.api.all import Context, Star, register
-from astrbot.api.event import AstrMessageEvent, filter
-from astrbot.core.message.message_event_result import MessageChain
+from astrbot.api.event import AstrMessageEvent, MessageChain, filter
+from astrbot.api.star import Context, Star
 from astrbot.core.platform.message_session import MessageSession
 from astrbot.core.platform.message_type import MessageType
 from astrbot.core.utils.session_lock import session_lock_manager
@@ -186,13 +185,9 @@ def _parse_test_args(message: str) -> tuple[bool, bool, float | None]:
     return force_speak, deliver, mock_hours
 
 
-@register(
-    "astrbot_plugin_subconscious",
-    "zzz27578",
-    "绑定私聊后，由主模型在临时沙盒中决策的主动消息插件",
-    "0.2.3",
-)
 class SubconsciousPlugin(Star):
+    """绑定私聊后，由主模型在临时沙盒中决策的主动消息插件。"""
+
     def __init__(self, context: Context, config: dict | None = None):
         super().__init__(context)
         self.config = config if config is not None else {}
@@ -468,7 +463,6 @@ class SubconsciousPlugin(Star):
     async def _evaluate(
         self,
         binding: Binding,
-        conversation,
         history: list[dict],
         force_speak: bool,
         mock_hours: float | None,
@@ -482,11 +476,9 @@ class SubconsciousPlugin(Star):
         logger.info(
             "[Subconscious] Calling main model in ephemeral sandbox: %s", provider_id
         )
-        _, persona, _, _ = await self.context.persona_manager.resolve_selected_persona(
+        _, persona, _ = await self.context.persona_manager.resolve_selected_persona(
             umo=binding.umo,
-            conversation_persona_id=conversation.persona_id,
             platform_name=platform.meta().name,
-            provider_settings=self.context.get_config(binding.umo),
         )
         limit = max(1, int(self.config.get("history_messages", 20)))
         contexts = _dialogue_context(history, limit)
@@ -573,9 +565,7 @@ message 只包含真正的对话内容，1–3 句，最多 {MAX_MESSAGE_LENGTH}
                     )
                 history = _read_history(conversation)
                 action, message, provider_id = await asyncio.wait_for(
-                    self._evaluate(
-                        binding, conversation, history, force_speak, mock_silence_hours
-                    ),
+                    self._evaluate(binding, history, force_speak, mock_silence_hours),
                     timeout=float(self.config.get("llm_timeout_seconds", 120)),
                 )
                 current_cid = await manager.get_curr_conversation_id(binding.umo)
